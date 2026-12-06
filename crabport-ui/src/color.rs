@@ -291,6 +291,12 @@ pub fn opaque_base_bg() -> Rgba {
 /// closes without saving) restores the persisted theme.
 pub fn preview_theme(cfg: &ThemeConfig) {
     *THEME.write() = Theme::from_config(cfg);
+    // gpui-animation caches each element's resolved StyleRefinement by id.
+    // Text colour is part of that snapshot, so a theme swap would otherwise
+    // leave button / tab labels painted in the previous palette (white on a
+    // new light background). Clearing the cache makes the next repaint seed
+    // every animated element from the fresh palette.
+    gpui_animation::reset_all_transitions();
 }
 
 /// Re-read the live `config.toml` theme into the cached [`Theme`]. Call this
@@ -300,6 +306,8 @@ pub fn refresh_theme() {
     let snapshot = config::snapshot();
     let mut guard = THEME.write();
     *guard = Theme::from_config(&snapshot.appearance.theme);
+    drop(guard);
+    gpui_animation::reset_all_transitions();
 }
 
 /// Apply a preset by id and persist it. Convenience wrapper for the Settings
