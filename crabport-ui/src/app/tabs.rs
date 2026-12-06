@@ -8,6 +8,7 @@ use rust_i18n::t;
 
 use super::{CrabPortTab, CrabportApp, Tab, TabKind, ToggleCommand};
 use crate::components::button::Button;
+use crate::components::host_selector::PanelSide;
 use crate::components::notification::{Notification, NotificationLevel};
 use crate::views::terminal::TerminalView;
 use crate::views::terminal::connection_overlay::{
@@ -591,6 +592,35 @@ impl CrabportApp {
     pub fn activate_tab(&mut self, id: u64) {
         if self.tabs.iter().any(|t| t.id == id) {
             self.active_tab_id = id;
+        }
+    }
+
+    /// Tab-bar activation entry point. Unlike plain [`Self::activate_tab`],
+    /// this also auto-binds the SFTP tab's right pane to the host of the
+    /// terminal tab the user was just viewing (only when that pane is still
+    /// in its `Disconnected` placeholder). This makes "connect in the
+    /// terminal, then click SFTP" show that host's files immediately, which
+    /// is what a file-browser user expects, without opening an extra SSH
+    /// session on every terminal connect.
+    pub fn activate_tab_from_tab_bar(&mut self, id: u64, window: &mut Window, cx: &mut App) {
+        let previous_id = self.active_tab_id;
+        let previous_host = if id == 1 && previous_id != 1 {
+            self.terminal_views
+                .get(&previous_id)
+                .and_then(|view| view.read(cx).host_id())
+        } else {
+            None
+        };
+
+        self.activate_tab(id);
+
+        if let Some(host_id) = previous_host {
+            let sftp_view = self.sftp_view.clone();
+            sftp_view.update(cx, |view, cx| {
+                if view.is_panel_disconnected(PanelSide::Right) {
+                    view.switch_panel_host(PanelSide::Right, Some(host_id), window, cx);
+                }
+            });
         }
     }
 

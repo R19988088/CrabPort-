@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_broadcast::Sender as BroadcastSender;
 use tokio::sync::Mutex as TokioMutex;
@@ -31,6 +32,16 @@ pub(crate) struct SftpTransferHandle {
     /// transfers started through the legacy fire-and-forget methods (and for
     /// tests) — the transfer then runs to completion with no user control.
     pub(crate) control: Option<Arc<TransferControl>>,
+    /// Set once a connection has established that the server has no usable
+    /// `sftp` subsystem. `auto` mode then skips the probe (and its 8-second
+    /// deadline) for every later transfer. A reconnect starts with a fresh
+    /// flag, so a server that gains SFTP later is picked up next session.
+    pub(crate) sftp_unavailable: Arc<AtomicBool>,
+    /// Mirrors [`crate::SshBackend::sftp_probe_in_flight`]. While the
+    /// startup probe is still negotiating, `sftp_available()` reports
+    /// `false` and callers use the shell/SCP path instead of opening a
+    /// second subsystem channel and blocking for the same deadline.
+    pub(crate) sftp_probe_in_flight: Arc<AtomicBool>,
 }
 
 /// Map the terminal crate's stage enum onto the control's `u8` stage ids.
@@ -123,26 +134,91 @@ impl SftpTransferHandle {
             .await;
     }
 
-    /// Build a byte-progress callback suitable for handing to the SFTP
-    /// streaming layer. The callback emits a `SftpTransferProgress` event
-    /// with the given `(kind, stage, message)` and the current `(done, total)`
-    /// byte counts. Throttled to one event per ~100ms so a fast transfer
-    /// doesn't flood the broadcast channel.
+    /// Is an SFTP subsystem usable for this connection?
     ///
-    /// The returned closure is `Send + Sync` and cheap to clone (it holds an
-    /// `Arc`), so it can be passed into `crabport-sftp`'s streaming functions.
-    pub(crate) fn make_byte_progress_cb(
+    /// Returns `true` when the cache already holds a session, or a fresh
+    /// connection succeeds (the fresh session is kept in the cache for the
+    /// transfer that is about to run). Returns `false` when the server has no
+    /// `sftp` subsystem — the caller can then fall back to SCP.
+    ///
+    /// The open is done under the session lock on purpose: two concurrent
+    /// transfers on the same tab should not each pay for a subsystem handshake
+    /// (and one of them would then be dropped).
+    pub(crate) async fn sftp_available(&self) -> bool {
+        if self.sftp_unavailable.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.sftp_session.lock().await.is_some() {
+            return true;
+        }
+        // The startup probe is already negotiating; don't open a second
+        // subsystem channel here (on servers without `sftp-server` both would
+        // wait out the 8s deadline and the caller would stall).
+        if self.sftp_probe_in_flight.load(Ordering::Relaxed) {
+            return false;
+        }
+        match self.open_sftp_session().await {
+            Ok(s) => {
+                self.sftp_unavailable.store(false, Ordering::Relaxed);
+                let mut slot = self.sftp_session.lock().await;
+                if slot.is_none() {
+                    *slot = Some(s);
+                }
+                true
+            }
+            Err(err) => {
+                self.sftp_unavailable.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    error = %err,
+                    "SFTP subsystem unavailable; falling back to SCP for transfers"
+                );
+                false
+            }
+        }
+    }
+
+    /// Clone the shared SSH client handle, or `None` before the backend has
+    /// finished connecting. The returned mutex is the same one the terminal
+    /// uses for channel creation, so callers must not hold `sftp_session`
+    /// while locking it (no code path does the reverse order).
+    pub(crate) async fn ssh_handle(
+        &self,
+    ) -> anyhow::Result<Arc<TokioMutex<client::Handle<SshHandler>>>> {
+        self.handle
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("SSH handle not available"))
+    }
+
+    /// Has the user cancelled this transfer? `false` for transfers without a
+    /// control handle (legacy callers / tests).
+    pub(crate) fn cancelled(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.is_cancelled())
+    }
+
+    /// Build a byte-progress callback carrying `(done, total)`. The callback
+    /// emits a `SftpTransferProgress` event and mirrors the numbers into the
+    /// transfer control (pause/resume UI). Throttled to ~100ms so a fast
+    /// transfer doesn't flood the broadcast channel; the final `done == total`
+    /// tick always goes through.
+    ///
+    /// The callback is also used by the SCP path: SCP's total arrives with the
+    /// remote `C` header, so the closure cannot bake in a fixed total.
+    pub(crate) fn make_progress_cb(
         &self,
         kind: SftpTransferKind,
         stage: SftpTransferStage,
         message: String,
-        total: u64,
-    ) -> Arc<dyn Fn(u64) + Send + Sync> {
+    ) -> Arc<dyn Fn(u64, u64) + Send + Sync> {
         let tx = self.event_tx.clone();
         let control = self.control.clone();
         let last = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let message = std::sync::Arc::new(message);
-        Arc::new(move |done: u64| {
+        Arc::new(move |done: u64, total: u64| {
             // Mirror every chunk into the control (unthrottled) so the
             // panel's progress bar is smooth even though the broadcast
             // event below is throttled.
@@ -152,15 +228,15 @@ impl SftpTransferHandle {
             }
             // Throttle: only emit if at least 100ms of wall-clock has passed
             // since the last emit. We approximate "time" with a monotonic
-            // nanos counter stored in the atomic — this avoids pulling in a
-            // `Mutex<Instant>` just for throttling.
+            // millisecond counter stored in the atomic — this avoids pulling
+            // in a `Mutex<Instant>` just for throttling.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let prev = last.load(std::sync::atomic::Ordering::Relaxed);
-            // 100ms throttle window.
-            if now.saturating_sub(prev) < 100 && done != total {
+            let is_final = total > 0 && done == total;
+            if now.saturating_sub(prev) < 100 && !is_final {
                 return;
             }
             last.store(now, std::sync::atomic::Ordering::Relaxed);

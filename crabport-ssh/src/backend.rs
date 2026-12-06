@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_broadcast::{InactiveReceiver, Sender as BroadcastSender, broadcast};
 use async_channel::{Sender as MpscSender, unbounded};
@@ -99,6 +100,19 @@ pub struct SshBackend {
     /// one) on every `sftp_navigate` call. Lazily (re)connected if `None`,
     /// e.g. after the server closes the channel or on first use.
     pub(crate) sftp_session: Arc<TokioMutex<Option<crabport_sftp::SftpBackend>>>,
+    /// Set once the server has been found to have no usable `sftp` subsystem.
+    /// Shared with every transfer handle so `auto` mode does not re-probe (and
+    /// wait out the 8s handshake deadline) on each transfer.
+    pub(crate) sftp_unavailable: Arc<AtomicBool>,
+    /// True while the startup SFTP probe is still negotiating with the
+    /// server. Transfer / navigation code treats "probing" as "not known
+    /// available" and falls back to SCP + shell rather than opening a second
+    /// subsystem channel and waiting out the same 8s deadline.
+    pub(crate) sftp_probe_in_flight: Arc<AtomicBool>,
+    /// Bumped by every user navigation. The startup probe caches its result
+    /// before writing the panel so a slow SFTP handshake cannot yank the
+    /// user back to the home directory after they already navigated.
+    pub(crate) sftp_nav_epoch: Arc<AtomicU64>,
     /// Abort handles for in-flight SFTP transfer tasks (download / upload /
     /// delete) spawned via `TOKIO.spawn` in the `CrabPortTerminal` impl.
     /// Tracked so that `Command::Close` can cancel them instead of letting
@@ -153,6 +167,12 @@ impl SshBackend {
         let sftp_session: Arc<TokioMutex<Option<crabport_sftp::SftpBackend>>> =
             Arc::new(TokioMutex::new(None));
         let sftp_session2 = sftp_session.clone();
+        let sftp_unavailable = Arc::new(AtomicBool::new(false));
+        let sftp_unavailable2 = sftp_unavailable.clone();
+        let sftp_probe_in_flight = Arc::new(AtomicBool::new(false));
+        let sftp_probe_in_flight2 = sftp_probe_in_flight.clone();
+        let sftp_nav_epoch = Arc::new(AtomicU64::new(0));
+        let sftp_nav_epoch2 = sftp_nav_epoch.clone();
         let transfer_tasks: Arc<PlMutex<Vec<AbortHandle>>> = Arc::new(PlMutex::new(Vec::new()));
         let transfer_tasks_close = transfer_tasks.clone();
 
@@ -198,19 +218,7 @@ impl SshBackend {
                 reverse_registry: reverse_registry_for_handler,
             };
 
-            let mut config = client::Config::default();
-            // Enable russh's protocol-level keepalive
-            // (`keepalive@openssh.com` GLOBAL_REQUEST). It exercises the
-            // transport without touching the remote PTY window size —
-            // unlike a `window_change(0,0,0,0)` probe, which sets the
-            // remote winsize to 0x0 and makes TUI apps (opencode/tmux)
-            // redraw to a degenerate size ("auto-zoom" symptom). `None`
-            // keeps the existing "keepalive disabled" semantics.
-            config.keepalive_interval = crabport_core::config::snapshot()
-                .appearance
-                .terminal
-                .effective_keepalive();
-            let config = Arc::new(config);
+            let config = Arc::new(crate::client_config::build());
             // Direct: plain (possibly proxied) TCP + handshake. With jump
             // hosts: connect + authenticate each hop, then run the target
             // handshake over a `direct-tcpip` channel of the last hop. The
@@ -452,39 +460,143 @@ impl SshBackend {
                 m.status = RemoteStatus::Connected;
             }
 
-            // ---- Try SFTP ----
-            // Open the SFTP subsystem once and cache it for the lifetime of
-            // the connection. Subsequent `sftp_navigate` calls reuse this
-            // session instead of opening (and leaking) a new channel each
-            // time.
-            match crabport_sftp::SftpBackend::connect(&sh).await {
-                Ok(sftp) => {
-                    tracing::info!("SSH: SFTP subsystem available");
-                    // Resolve cwd
-                    match sftp.canonicalize(".").await {
-                        Ok(cwd) => {
-                            *sftp_cwd2.write() = Some(Arc::new(cwd));
-                        }
-                        Err(e) => tracing::warn!("SSH: SFTP canonicalize failed ({e})"),
-                    }
-                    match sftp.read_dir(".").await {
-                        Ok(entries) => {
-                            *sftp_entries2.write() = Some(Arc::new(entries));
-                        }
-                        Err(e) => tracing::warn!("SSH: SFTP read_dir failed ({e})"),
-                    }
-                    *sftp_session2.lock().await = Some(sftp);
-                }
-                Err(e) => tracing::warn!("SSH: SFTP subsystem not available ({e})"),
-            }
-
-            // ---- Spawn monitor task ----
-            // Wrap the Handle in Arc<TokioMutex> so the monitor task can use it.
-            // Handle is not Clone, so we share it via Arc.
+            // ---- Try SFTP (in the background) ----
+            // Opening the subsystem is not allowed to delay the terminal: a
+            // server without `sftp-server` accepts the request but never
+            // answers the version exchange, which otherwise freezes the tab
+            // for the whole handshake deadline. The channel open/request is
+            // short (handle lock held only for that), the version exchange
+            // runs without the lock. When it fails we prime the file panel
+            // through the shell instead (see `scp_fs`), so an SCP-only server
+            // still shows its home directory.
             let handle_for_monitor = Arc::new(TokioMutex::new(sh));
-
-            // Share the same Arc with SshBackend for SFTP access.
             *handle_for_spawn.lock().await = Some(handle_for_monitor.clone());
+
+            let handle_for_listing = handle_for_monitor.clone();
+            let sftp_session_for_probe = sftp_session2.clone();
+            let sftp_unavailable_for_probe = sftp_unavailable2;
+            let entries_for_probe = sftp_entries2.clone();
+            let cwd_for_probe = sftp_cwd2.clone();
+            let nav_epoch_for_probe = sftp_nav_epoch2;
+            let probe_in_flight = sftp_probe_in_flight2;
+            let event_tx_for_probe = event_tx2.clone();
+            TOKIO.spawn(async move {
+                probe_in_flight.store(true, Ordering::Relaxed);
+                let epoch_at_start = nav_epoch_for_probe.load(Ordering::Relaxed);
+                // The user may navigate while the (slow) SFTP handshake is
+                // still running; once that happens the probe must only fill
+                // the cache, not repaint the panel back to the home directory.
+                let panel_is_current =
+                    || nav_epoch_for_probe.load(Ordering::Relaxed) == epoch_at_start;
+
+                // Provisional shell listing first: it fills the panel in
+                // milliseconds, so a server without SFTP shows its home
+                // directory immediately instead of an empty pane for the
+                // whole handshake deadline. On SFTP servers the precise
+                // SFTP listing below replaces it moments later.
+                let shell_listed = {
+                    let guard = handle_for_listing.lock().await;
+                    match crate::scp_fs::list_dir(&guard, ".").await {
+                        Ok((cwd, mut entries)) => {
+                            let mut shown_cwd = cwd;
+                            // Embedded targets (OpenWrt routers, appliances)
+                            // commonly have an empty `/root`: showing just the
+                            // synthetic `..` row looks like "the file panel is
+                            // broken" even though the connection succeeded.
+                            // Fall back to `/` once so the first screen shows
+                            // real entries; SFTP hosts overwrite this with the
+                            // authoritative home listing moments later.
+                            if entries.is_empty() && shown_cwd != "/" {
+                                if let Ok((root_cwd, root_entries)) =
+                                    crate::scp_fs::list_dir(&guard, "/").await
+                                {
+                                    if !root_entries.is_empty() {
+                                        tracing::info!(
+                                            "SSH: home '{}' is empty; showing '{}' instead",
+                                            shown_cwd,
+                                            root_cwd
+                                        );
+                                        shown_cwd = root_cwd;
+                                        entries = root_entries;
+                                    }
+                                }
+                            }
+                            if panel_is_current() {
+                                *cwd_for_probe.write() = Some(Arc::new(shown_cwd));
+                                *entries_for_probe.write() = Some(Arc::new(entries));
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            tracing::warn!("SSH: shell listing failed ({e})");
+                            false
+                        }
+                    }
+                };
+
+                let channel = {
+                    let guard = handle_for_listing.lock().await;
+                    crabport_sftp::SftpBackend::open_subsystem_channel(&guard).await
+                };
+                let probe = match channel {
+                    Ok(channel) => crabport_sftp::SftpBackend::from_channel(channel).await,
+                    Err(err) => Err(err),
+                };
+                match probe {
+                    Ok(sftp) => {
+                        sftp_unavailable_for_probe.store(false, Ordering::Relaxed);
+                        tracing::info!("SSH: SFTP subsystem available");
+                        // Resolve cwd
+                        match sftp.canonicalize(".").await {
+                            Ok(cwd) => {
+                                if panel_is_current() {
+                                    *cwd_for_probe.write() = Some(Arc::new(cwd));
+                                }
+                            }
+                            Err(e) => tracing::warn!("SSH: SFTP canonicalize failed ({e})"),
+                        }
+                        match sftp.read_dir(".").await {
+                            Ok(entries) => {
+                                if panel_is_current() {
+                                    *entries_for_probe.write() = Some(Arc::new(entries));
+                                }
+                            }
+                            Err(e) => tracing::warn!("SSH: SFTP read_dir failed ({e})"),
+                        }
+                        *sftp_session_for_probe.lock().await = Some(sftp);
+                    }
+                    Err(e) => {
+                        sftp_unavailable_for_probe.store(true, Ordering::Relaxed);
+                        tracing::warn!(
+                            "SSH: SFTP subsystem not available ({e}); using SCP + shell fallback"
+                        );
+                        // The provisional listing above is already the final
+                        // one; only retry if the shell failed too.
+                        if !shell_listed {
+                            let guard = handle_for_listing.lock().await;
+                            match crate::scp_fs::list_dir(&guard, ".").await {
+                                Ok((cwd, entries)) => {
+                                    if panel_is_current() {
+                                        *cwd_for_probe.write() = Some(Arc::new(cwd));
+                                        *entries_for_probe.write() = Some(Arc::new(entries));
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("SSH: shell fallback listing failed ({e})")
+                                }
+                            }
+                        }
+                    }
+                }
+                probe_in_flight.store(false, Ordering::Relaxed);
+                // The listing fields are read directly by the UI; this event
+                // only schedules the repaint that makes the file panel show
+                // the provisional shell listing (or the precise SFTP one)
+                // instead of an empty "connecting" pane.
+                let _ = event_tx_for_probe
+                    .broadcast(BackendEvent::SftpListingChanged)
+                    .await;
+            });
 
             let monitor_for_task = monitor2.clone();
             TOKIO.spawn(async move {
@@ -661,6 +773,9 @@ impl SshBackend {
             sftp_entries,
             sftp_cwd,
             sftp_session,
+            sftp_unavailable,
+            sftp_probe_in_flight,
+            sftp_nav_epoch,
             transfer_tasks,
             reverse_registry,
             jump_guard,
@@ -792,6 +907,9 @@ impl SshBackend {
             sftp_entries: sftp_entries2,
             sftp_cwd: sftp_cwd2,
             sftp_session: sftp_session2,
+            sftp_unavailable: self.sftp_unavailable.clone(),
+            sftp_probe_in_flight: self.sftp_probe_in_flight.clone(),
+            sftp_nav_epoch: self.sftp_nav_epoch.clone(),
             transfer_tasks,
             reverse_registry: self.reverse_registry.clone(),
             jump_guard: self.jump_guard.clone(),
@@ -829,6 +947,8 @@ impl SshBackend {
             sftp_session: self.sftp_session.clone(),
             event_tx: Some(self.event_tx.clone()),
             control: None,
+            sftp_unavailable: self.sftp_unavailable.clone(),
+            sftp_probe_in_flight: self.sftp_probe_in_flight.clone(),
         };
         crate::transfer::sftp_download_impl(&backend, remote_path, local_path).await
     }
@@ -844,6 +964,8 @@ impl SshBackend {
             sftp_session: self.sftp_session.clone(),
             event_tx: Some(self.event_tx.clone()),
             control: None,
+            sftp_unavailable: self.sftp_unavailable.clone(),
+            sftp_probe_in_flight: self.sftp_probe_in_flight.clone(),
         };
         crate::transfer::sftp_upload_impl(&backend, local_path, remote_path).await
     }
@@ -891,6 +1013,8 @@ impl SshBackend {
             sftp_session: self.sftp_session.clone(),
             event_tx: Some(self.event_tx.clone()),
             control,
+            sftp_unavailable: self.sftp_unavailable.clone(),
+            sftp_probe_in_flight: self.sftp_probe_in_flight.clone(),
         }
     }
 }

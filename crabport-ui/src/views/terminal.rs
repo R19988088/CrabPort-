@@ -876,6 +876,12 @@ impl TerminalView {
                             }
                         });
                     }
+                    crabport_terminal::terminal::BackendEvent::SftpListingChanged => {
+                        // The backend refreshed `sftp_entries()` / `sftp_cwd()`
+                        // out-of-band. Repaint so the SFTP file panel picks up
+                        // the new listing (and hides its connection overlay).
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    }
                     crabport_terminal::terminal::BackendEvent::Data(_) => {}
                     crabport_terminal::terminal::BackendEvent::HistoryLoaded(_) => {
                         // The session's `start` loop already merged the

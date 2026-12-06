@@ -42,6 +42,7 @@ pub struct Button {
     bg_selected: u32,
     bg_disabled: u32,
     border: u32,
+    text: u32,
     text_disabled: u32,
     /// Override for the icon's `text_color`. When `Some`, the svg uses this
     /// instead of the default selected/muted heuristic — used by `.primary()`
@@ -87,6 +88,7 @@ impl Button {
             bg_selected: btn_bg_selected(),
             bg_disabled: btn_bg_disabled(),
             border: btn_border(),
+            text: text_primary(),
             text_disabled: btn_text_disabled(),
             icon_color: None,
             occlude_mouse: false,
@@ -132,12 +134,11 @@ impl Button {
             bg_selected: btn_primary_bg_selected(),
             bg_disabled: btn_primary_bg_disabled(),
             border: btn_primary_border(),
+            text: btn_primary_text(),
             text_disabled: btn_primary_text_disabled(),
-            // The primary button sits on a saturated accent fill, so the
-            // icon must be light — same family as text_primary — regardless
-            // of selection state. Without this, the default muted icon
-            // disappears against the colored background.
-            icon_color: Some(text_primary()),
+            // The primary button sits on a dark accent fill, so both text and
+            // icon are light regardless of the surrounding theme.
+            icon_color: Some(btn_primary_text()),
             ..self
         }
     }
@@ -285,6 +286,7 @@ impl RenderOnce for Button {
         let bg_selected = self.bg_selected;
         let bg_disabled = self.bg_disabled;
         let border = self.border;
+        let text = self.text;
         let text_disabled = self.text_disabled;
         // Interpret each color as rgba() so the alpha channel is respected.
         // Constants ≤ 0xFFFFFF (3-byte RGB) get an implicit opaque alpha
@@ -433,7 +435,7 @@ impl RenderOnce for Button {
                     .text_color(to_color(text_disabled))
             },
             move |this| {
-                this.text_color(rgb(text_primary()))
+                this.text_color(to_color(text))
                     .when_some(self.on_hover, |this, on_hover| {
                         this.on_hover(move |h, w, a| (on_hover)(h, w, a))
                     })

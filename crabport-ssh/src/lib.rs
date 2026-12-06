@@ -3,10 +3,12 @@
 //! Spawns an async task that connects to the remote host, opens a PTY session,
 //! and bridges data between the terminal parser and the SSH channel.
 
+mod client_config;
 mod handler;
 mod jump;
 mod keys;
 mod monitor;
+mod scp_fs;
 mod terminal;
 mod transfer;
 

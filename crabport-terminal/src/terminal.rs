@@ -85,6 +85,12 @@ pub enum BackendEvent {
         /// determinate progress bar.
         bytes: Option<SftpTransferBytes>,
     },
+    /// A directory listing refresh completed — either a user navigation or
+    /// the backend's startup shell/SFTP probe. The payload is empty because
+    /// the UI reads the listing from the backend's `sftp_entries()` /
+    /// `sftp_cwd()` accessors; the event exists purely to schedule a repaint
+    /// so the SFTP file panel does not stay stuck on its "connecting" frame.
+    SftpListingChanged,
     /// Shell history loaded from the TTY's history file
     /// (`~/.bash_history`, `~/.zsh_history`, …). Emitted by a backend in
     /// response to [`CrabPortTerminal::refresh_history`]; the payload is
@@ -981,6 +987,9 @@ impl TerminalSession {
                                     Ok(BackendEvent::SftpTransferProgress { .. }) => {
                                         // UI-only event; ignore during batch drain.
                                     }
+                                    Ok(BackendEvent::SftpListingChanged) => {
+                                        // UI-only event; ignore during batch drain.
+                                    }
                                     Ok(BackendEvent::HistoryLoaded(_)) => {
                                         // Handled in the outer loop (not here,
                                         // inside the term lock) — drain ignores it.
@@ -1014,6 +1023,7 @@ impl TerminalSession {
                         // terminal parser. Ignore them here.
                         BackendEvent::SftpTransferFinished { .. } => {}
                         BackendEvent::SftpTransferProgress { .. } => {}
+                        BackendEvent::SftpListingChanged => {}
                         // Merge the freshly-loaded TTY history file
                         // contents into the in-memory deque. The backend
                         // delivers most-recent-first.

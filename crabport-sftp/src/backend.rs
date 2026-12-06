@@ -1,5 +1,6 @@
 use anyhow::Result;
-use russh::client::Handle;
+use russh::Channel;
+use russh::client::{Handle, Msg};
 use russh_sftp::client::SftpSession;
 
 use crate::CrabPortSftp;
@@ -22,10 +23,42 @@ impl SftpBackend {
     where
         H: russh::client::Handler + Send,
     {
+        let channel = Self::open_subsystem_channel(handle).await?;
+        Self::from_channel(channel).await
+    }
+
+    /// Open the `sftp` subsystem channel and request the subsystem, without
+    /// waiting for the SFTP version exchange. Callers that must not hold the
+    /// SSH handle mutex during the (possibly long) version handshake can
+    /// split the operation here and finish with [`Self::from_channel`].
+    pub async fn open_subsystem_channel<H>(handle: &Handle<H>) -> Result<Channel<Msg>>
+    where
+        H: russh::client::Handler + Send,
+    {
         let channel = handle.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
+        Ok(channel)
+    }
 
-        let sftp = SftpSession::new(channel.into_stream()).await?;
+    /// Finish opening an SFTP session on a channel produced by
+    /// [`Self::open_subsystem_channel`].
+    ///
+    /// A server can accept the subsystem request and then never answer the
+    /// SFTP version exchange (Dropbear without `sftp-server` closes the
+    /// process but leaves the channel half-open from the client's point of
+    /// view). Without a deadline the caller — including the connect sequence
+    /// that builds the whole tab — would wait forever.
+    pub async fn from_channel(channel: Channel<Msg>) -> Result<Self> {
+        let sftp = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "SFTP subsystem did not answer within 8s (is `sftp-server` installed on the server?)"
+            )
+        })??;
         Ok(Self { session: sftp })
     }
 

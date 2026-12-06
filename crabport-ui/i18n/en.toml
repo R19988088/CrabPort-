@@ -575,7 +575,11 @@ page_ai = "AI Agent"
 
 [window.settings.connection]
 section = "Connection"
-desc = "Keepalive probes keep idle sessions from being dropped by NAT and firewall timeouts; auto-reconnect re-establishes a session that drops unexpectedly."
+desc = "The file-transfer protocol selects the channel for uploads and downloads: Auto prefers SFTP and falls back to SCP when the server has no sftp subsystem. Keepalive probes keep idle sessions from being dropped by NAT and firewall timeouts; auto-reconnect re-establishes a session that drops unexpectedly."
+transfer_protocol = "File transfer protocol"
+transfer_protocol_auto = "Auto (prefer SFTP)"
+transfer_protocol_sftp = "SFTP only"
+transfer_protocol_scp = "SCP only"
 keepalive = "Keepalive interval (s)"
 auto_reconnect = "Auto-reconnect on drop"
 

@@ -576,7 +576,11 @@ page_ai = "AI Agent"
 
 [window.settings.connection]
 section = "连接"
-desc = "心跳探测避免空闲会话被 NAT / 防火墙超时断开；断线自动重连会在会话意外掉线后重新建立连接。"
+desc = "文件传输协议决定上传/下载走哪条通道：自动模式优先 SFTP，服务器没有 sftp 子系统时回退到 SCP。心跳探测避免空闲会话被 NAT / 防火墙超时断开；断线自动重连会在会话意外掉线后重新建立连接。"
+transfer_protocol = "文件传输协议"
+transfer_protocol_auto = "自动（优先 SFTP）"
+transfer_protocol_sftp = "仅 SFTP"
+transfer_protocol_scp = "仅 SCP"
 keepalive = "心跳间隔 (秒)"
 auto_reconnect = "断线自动重连"
 

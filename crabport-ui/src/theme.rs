@@ -47,6 +47,11 @@ static BUILTIN_THEMES: &[(&str, &str, &str)] = &[
         include_str!("../assets/themes/modern-dark.toml"),
     ),
     (
+        "modern-light",
+        "Modern Light",
+        include_str!("../assets/themes/modern-light.toml"),
+    ),
+    (
         "mocha",
         "Catppuccin Mocha",
         include_str!("../assets/themes/mocha.toml"),

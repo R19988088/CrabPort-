@@ -18,7 +18,8 @@ use rust_i18n::t;
 
 use crabport_agent::{TOOL_NAMES, ToolKind};
 use crabport_core::config::{
-    self, AiProviderConfig, AnimationSpeed, StartupPage, ToolPermission, is_builtin_provider,
+    self, AiProviderConfig, AnimationSpeed, StartupPage, ToolPermission, TransferProtocol,
+    is_builtin_provider,
 };
 use crabport_core::credential::HostEntry;
 
@@ -268,6 +269,8 @@ pub struct SettingsWindow {
     animation_speed_dropdown_open: bool,
     /// Open flag for the default-panel-page dropdown.
     panel_page_dropdown_open: bool,
+    /// Open flag for the file-transfer-protocol dropdown.
+    transfer_protocol_dropdown_open: bool,
     /// AI preset dropdown currently open — the entry id, or `None` when all
     /// are closed (only one dropdown open at a time).
     ai_open_dropdown: Option<String>,
@@ -443,6 +446,7 @@ impl SettingsWindow {
             startup_dropdown_open: false,
             animation_speed_dropdown_open: false,
             panel_page_dropdown_open: false,
+            transfer_protocol_dropdown_open: false,
             font_search_input,
             font_size_input,
             font_size_focused: false,
@@ -1577,6 +1581,56 @@ impl SettingsWindow {
         let handle = cx.entity().clone();
         let term_cfg = config::snapshot().appearance.terminal;
 
+        // File-transfer protocol. `auto` (the default) keeps SFTP and only
+        // falls back to SCP when the server has no `sftp` subsystem; the pair
+        // below is for servers where the choice must be forced either way.
+        let protocol = config::snapshot().transfer.protocol;
+        let protocol_values = ["auto", "sftp", "scp"];
+        let protocol_idx = protocol_values
+            .iter()
+            .position(|v| *v == protocol.as_str())
+            .unwrap_or(0);
+        let protocol_dropdown = {
+            let h_for_change = handle.clone();
+            let mut dd = Dropdown::new("settings-transfer-protocol")
+                .is_open(self.transfer_protocol_dropdown_open)
+                .selected(protocol_idx);
+            for (label, value) in [
+                (
+                    t!("window.settings.connection.transfer_protocol_auto"),
+                    "auto",
+                ),
+                (
+                    t!("window.settings.connection.transfer_protocol_sftp"),
+                    "sftp",
+                ),
+                (
+                    t!("window.settings.connection.transfer_protocol_scp"),
+                    "scp",
+                ),
+            ] {
+                dd = dd.item_with_value(label.to_string(), value.to_string());
+            }
+            dd.on_toggle(Self::dropdown_toggle(&handle, |v| {
+                &mut v.transfer_protocol_dropdown_open
+            }))
+            .on_change(move |idx, _w, cx| {
+                let protocol = match idx {
+                    1 => TransferProtocol::Sftp,
+                    2 => TransferProtocol::Scp,
+                    _ => TransferProtocol::Auto,
+                };
+                let _ = config::update(|cfg| {
+                    cfg.transfer.protocol = protocol;
+                });
+                Self::close_dropdown(
+                    &h_for_change,
+                    |v| &mut v.transfer_protocol_dropdown_open,
+                    cx,
+                );
+            })
+        };
+
         // Keepalive interval stepper — `min 0` lets the user disable
         // keepalive by clearing the field down to 0 (matches
         // `effective_keepalive`).
@@ -1599,6 +1653,10 @@ impl SettingsWindow {
                     Section::new()
                         .header(t!("window.settings.connection.section"))
                         .desc(t!("window.settings.connection.desc"))
+                        .field(
+                            t!("window.settings.connection.transfer_protocol").to_string(),
+                            div().w(px(180.0)).child(protocol_dropdown),
+                        )
                         .field(
                             t!("window.settings.connection.keepalive").to_string(),
                             div().w(px(180.0)).child(keepalive_stepper),

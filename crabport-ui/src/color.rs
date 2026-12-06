@@ -101,6 +101,7 @@ theme_fields!(
     btn_primary_bg_selected => button_primary.bg_selected,
     btn_primary_bg_disabled => button_primary.bg_disabled,
     btn_primary_border => button_primary.border,
+    btn_primary_text => button_primary.text,
     btn_primary_text_disabled => button_primary.text_disabled,
     // Button — ghost
     btn_ghost_bg => button_ghost.bg,
@@ -333,6 +334,34 @@ pub fn apply_theme(id: &str) -> Theme {
     });
     refresh_theme();
     theme()
+}
+
+/// True when the active palette is a light one. Uses the perceived
+/// luminance of `bg_base` rather than the theme id so custom light themes
+/// (loaded from `themes/*.toml`) work with the same sun/moon switch.
+pub fn is_light_theme() -> bool {
+    let hex = theme().bg_base & 0x00FF_FFFF;
+    let r = ((hex >> 16) & 0xFF) as f32;
+    let g = ((hex >> 8) & 0xFF) as f32;
+    let b = (hex & 0xFF) as f32;
+    // Rec. 709 luminance; 0.5 splits the palette into light/dark halves.
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) > 127.5
+}
+
+/// Keep gpui-component's own semantic palette (inputs, dropdowns, menus,
+/// tab labels, disabled text, etc.) in the same light/dark mode as our
+/// custom palette. Those widgets read `cx.theme()` colors, which are
+/// independent of `crate::color`; without this switch a light CrabPort
+/// palette would still paint white component text on white surfaces.
+pub fn sync_component_mode(cx: &mut gpui::App) {
+    use gpui_component::theme::{Theme, ThemeMode};
+    let mode = if is_light_theme() {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    tracing::info!("theme: component mode = {:?}", mode);
+    Theme::change(mode, None, cx);
 }
 
 #[cfg(test)]

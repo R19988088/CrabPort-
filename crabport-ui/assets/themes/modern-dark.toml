@@ -43,6 +43,7 @@ bg_selected = "#4338ca"
 bg_disabled = "#312e81"
 border = "#6366f1"
 text_disabled = "#a5b4fc"
+text = "#ffffff"
 
 [button_ghost]
 bg = "#00000000"
@@ -104,3 +105,4 @@ bright_white = "#e6e9ef"
 
 [selection]
 bg = "#6b7080"
+

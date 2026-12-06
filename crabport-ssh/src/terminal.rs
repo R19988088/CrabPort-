@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use async_broadcast::Receiver as BroadcastReceiver;
 
-use crabport_sftp::CrabPortSftp;
 use crabport_terminal::terminal::{
     BackendEvent, CrabPortMonitor, CrabPortTerminal, ExecCallback, ExecCancel, ExecOutput,
     RemoteMetrics, RemoteStatus, SftpTransferKind,
@@ -87,59 +86,35 @@ impl CrabPortTerminal for SshBackend {
     }
 
     fn sftp_navigate(&self, path: &str) {
-        let handle = self.handle.clone();
+        // Any user navigation invalidates the startup probe's panel update
+        // (see `sftp_nav_epoch` in the SSH backend).
+        self.sftp_nav_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Build the same lightweight view the transfer orchestration uses so
+        // navigation shares the SFTP cache and, on SCP-only servers, falls
+        // back to a shell listing instead of failing outright.
+        let backend = crate::transfer::SftpTransferHandle {
+            handle: self.handle.clone(),
+            sftp_session: self.sftp_session.clone(),
+            event_tx: Some(self.event_tx.clone()),
+            control: None,
+            sftp_unavailable: self.sftp_unavailable.clone(),
+            sftp_probe_in_flight: self.sftp_probe_in_flight.clone(),
+        };
         let entries = self.sftp_entries.clone();
         let cwd = self.sftp_cwd.clone();
-        let sftp_session = self.sftp_session.clone();
         let path = path.to_string();
         TOKIO.spawn(async move {
-            // Reuse the cached SFTP session if we still have one. Only
-            // (re)connect when the cache is empty — e.g. on the very first
-            // navigate after a connect that didn't establish SFTP, or after
-            // the session was dropped following an error. This avoids paying
-            // the ~24ms SFTP handshake on every directory change.
-            let sftp = {
-                let mut guard = sftp_session.lock().await;
-                if guard.is_none() {
-                    let hg = handle.lock().await;
-                    let Some(h) = hg.as_ref() else {
-                        return;
-                    };
-                    let h = h.lock().await;
-                    match crabport_sftp::SftpBackend::connect(&*h).await {
-                        Ok(s) => *guard = Some(s),
-                        Err(e) => {
-                            tracing::warn!("SFTP navigate: connect failed ({e})");
-                            return;
-                        }
-                    }
-                }
-                // Take the session out of the cache for the duration of this
-                // operation so concurrent navigations don't fight over the
-                // same channel. We put it back (or drop it on error) below.
-                guard.take().expect("just ensured Some")
-            };
-
-            // Resolve the target path
-            let resolved = match sftp.canonicalize(&path).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("SFTP navigate: canonicalize '{}' failed ({e})", path);
-                    // Drop the session — the channel may be dead.
-                    let _ = sftp.close().await;
-                    return;
-                }
-            };
-            match sftp.read_dir(&resolved).await {
-                Ok(dir_entries) => {
+            match crate::transfer::canonicalize_and_list(&backend, &path).await {
+                Ok((resolved, dir_entries)) => {
                     *entries.write() = Some(Arc::new(dir_entries));
                     *cwd.write() = Some(Arc::new(resolved));
-                    // Return the live session to the cache.
-                    *sftp_session.lock().await = Some(sftp);
+                    if let Some(tx) = backend.event_tx.as_ref() {
+                        let _ = tx.broadcast(BackendEvent::SftpListingChanged).await;
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("SFTP navigate: read_dir failed ({e})");
-                    let _ = sftp.close().await;
+                Err(err) => {
+                    tracing::warn!("SFTP navigate: '{}' failed ({err})", path);
                 }
             }
         });

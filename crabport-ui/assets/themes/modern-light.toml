@@ -1,0 +1,105 @@
+# Modern Light — a clean, low-glare light palette with the same indigo accent.
+#
+# Same structure as modern-dark; every color leaf is listed so the palette is
+# self-contained and can be copied into `{data_dir}/crabport/themes/` for
+# customization. The terminal palette is tuned for a white background: ANSI
+# colors are darker than their dark-theme counterparts so they stay legible.
+
+name = "modern-light"
+
+[base]
+bg_base = "#f7f8fb"
+bg_sidebar = "#eceef3"
+bg_tab_bar = "#eef1f6"
+
+[border]
+border = "#d4d9e2"
+
+[surface]
+surface_hover = "#e8ecf2"
+surface_active = "#dde2ea"
+
+[text]
+text_primary = "#1c2028"
+text_muted = "#5f6775"
+
+[button]
+bg = "#ffffff"
+bg_hover = "#f0f3f7"
+bg_selected = "#e4e8ef"
+bg_pressed = "#d7dde6"
+bg_disabled = "#f4f5f8"
+border = "#ccd2dc"
+text_disabled = "#6b7280"
+
+[button_primary]
+bg = "#565d73"
+bg_hover = "#4b5164"
+bg_selected = "#3f4454"
+bg_disabled = "#dfe2e8"
+border = "#565d73"
+text_disabled = "#6b7280"
+text = "#ffffff"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#e8ecf2ff"
+bg_selected = "#dde2eaff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#6b7280ff"
+
+[tab_button]
+bg = "#eef1f6"
+bg_hover = "#e2e7ee"
+bg_selected = "#ffffff"
+bg_pressed = "#d6dce5"
+bg_disabled = "#f2f3f6"
+border = "#d4d9e2"
+text_disabled = "#6b7280"
+
+[input]
+bg = "#ffffff"
+bg_focused = "#ffffff"
+bg_disabled = "#f2f4f7"
+text_disabled = "#6b7280"
+border = "#ccd2dc"
+border_hover = "#b7bfcb"
+border_focused = "#6366f1"
+border_error = "#dc2626"
+placeholder = "#6b7280"
+selection = "#6366f133"
+
+[command]
+overlay = "#00000022"
+bg = "#ffffff"
+border = "#d4d9e2"
+item_hover = "#f0f3f7"
+item_active = "#e4e8ef"
+group_label = "#5f6775"
+
+[terminal]
+fg = "#20242b"
+bg = "#ffffff"
+cursor = "#4f46e5"
+black = "#3b4048"
+red = "#c0392b"
+green = "#1e7f4f"
+yellow = "#9a6700"
+blue = "#2457c5"
+magenta = "#8e44ad"
+cyan = "#0e7490"
+white = "#4b5563"
+bright_black = "#6b7280"
+bright_red = "#dc2626"
+bright_green = "#16a34a"
+bright_yellow = "#ca8a04"
+bright_blue = "#2563eb"
+bright_magenta = "#a855f7"
+bright_cyan = "#0891b2"
+bright_white = "#111827"
+
+[selection]
+bg = "#bfdbfe"
+
+

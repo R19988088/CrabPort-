@@ -690,7 +690,7 @@ theme_group!(ThemeBase; bg_base, bg_sidebar, bg_tab_bar);
 theme_group!(ThemeBorder; border);
 theme_group!(ThemeSurface; surface_hover, surface_active);
 theme_group!(ThemeText; text_primary, text_muted);
-theme_group!(ThemeButton; bg, bg_hover, bg_selected, bg_pressed, bg_disabled, border, text_disabled);
+theme_group!(ThemeButton; bg, bg_hover, bg_selected, bg_pressed, bg_disabled, border, text_disabled, text);
 theme_group!(ThemeInput; bg, bg_focused, bg_disabled, text_disabled, border, border_hover, border_focused, border_error, placeholder, selection);
 theme_group!(ThemeCommand; overlay, bg, border, item_hover, item_active, group_label);
 theme_group!(ThemeTerminal; fg, bg, cursor, black, red, green, yellow, blue, magenta, cyan, white, bright_black, bright_red, bright_green, bright_yellow, bright_blue, bright_magenta, bright_cyan, bright_white);
@@ -757,7 +757,8 @@ impl ThemeConfig {
                 border: "#2e333f", text_disabled: "#6b7080"),
             button_primary: tc!(ThemeButton;
                 bg: "#6366f1", bg_hover: "#4f46e5", bg_selected: "#4338ca",
-                bg_disabled: "#312e81", border: "#6366f1", text_disabled: "#a5b4fc"),
+                bg_disabled: "#312e81", border: "#6366f1",
+                text_disabled: "#a5b4fc", text: "#ffffff"),
             button_ghost: tc!(ThemeButton;
                 bg: "#00000000", bg_hover: "#2e333fff", bg_selected: "#262a34ff",
                 bg_disabled: "#00000000", border: "#00000000", text_disabled: "#6b7080ff"),
@@ -1107,6 +1108,52 @@ impl AiAgentConfig {
     }
 }
 
+/// How file transfers move bytes to and from an SSH host.
+///
+/// SFTP is the modern subsystem-based protocol and the default; SCP is the
+/// legacy `scp -t` / `scp -f` protocol, kept for servers that either do not
+/// expose the `sftp` subsystem at all (embedded devices, older sshd builds)
+/// or where SFTP is unusably slow. `Auto` prefers SFTP and silently falls
+/// back to SCP only when the server has no SFTP subsystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TransferProtocol {
+    /// Prefer SFTP, fall back to SCP when the subsystem is unavailable.
+    #[default]
+    Auto,
+    /// Always use SFTP.
+    Sftp,
+    /// Always use SCP.
+    Scp,
+}
+
+impl TransferProtocol {
+    /// Stable id used by `config.toml` and the settings dropdown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sftp => "sftp",
+            Self::Scp => "scp",
+        }
+    }
+}
+
+/// File-transfer settings, stored under `[transfer]` in `config.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferConfig {
+    /// Wire protocol used for uploads / downloads / directory staging.
+    #[serde(default)]
+    pub protocol: TransferProtocol,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            protocol: TransferProtocol::default(),
+        }
+    }
+}
+
 /// Top-level config root, serialized to `config.toml` and reachable via the
 /// [`CONFIG`] `LazyLock`.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1121,6 +1168,10 @@ pub struct CrabPortConfig {
     /// AI assistant settings, stored under `[ai]`.
     #[serde(default)]
     pub ai: AiConfig,
+
+    /// File-transfer protocol settings, stored under `[transfer]`.
+    #[serde(default)]
+    pub transfer: TransferConfig,
 }
 
 // ---------------------------------------------------------------------------

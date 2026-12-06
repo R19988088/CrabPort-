@@ -1,22 +1,26 @@
-use crabport_sftp::CrabPortSftp;
+use std::path::PathBuf;
+
+use crabport_sftp::{build_tar_gz, local_tmp_path, unpack_tar_gz, validate_gzip};
 use crabport_terminal::terminal::{SftpTransferKind, SftpTransferStage};
 
 use super::file::{sftp_download_file_impl, sftp_upload_file_impl};
 use super::handle::SftpTransferHandle;
 use super::path::{join_remote_path, remote_tmp_path, shell_quote, split_parent_basename};
+use super::remote_fs;
+use super::wire;
 use crate::monitor::exec_with_status;
 
 /// Conventional shell exit code for "command not found". Used to detect
-/// when the remote lacks `tar` so we can fall back to recursive SFTP.
+/// when the remote lacks `tar` so we can fall back to recursive transfers.
 const EXIT_COMMAND_NOT_FOUND: u32 = 127;
 
 /// Download a remote directory into `local_path`.
 ///
-/// Primary path (1A): `tar czf` remotely → SFTP download `.tar.gz` →
-/// client `tar::Archive::unpack`.
+/// Primary path: `tar czf` remotely → move the `.tar.gz` with the selected
+/// wire protocol → client-side unpack.
 ///
-/// Fallback (1B): if the remote `tar` is missing (exit 127), recurse via
-/// pure SFTP `read_dir` + per-file [`sftp_download_file_impl`].
+/// Fallback: if the remote `tar` is missing (exit 127), recurse per file
+/// (SFTP or SCP depending on availability).
 pub(crate) async fn sftp_download_dir_impl(
     backend: &SftpTransferHandle,
     remote_path: &str,
@@ -26,7 +30,7 @@ pub(crate) async fn sftp_download_dir_impl(
         Ok(()) => Ok(()),
         Err(e) if e.downcast_ref::<RemoteCommandNotFound>().is_some() => {
             tracing::warn!(
-                "SFTP download: remote tar unavailable, falling back to recursive SFTP ({e})"
+                "transfer download: remote tar unavailable, falling back to recursive transfer ({e})"
             );
             sftp_download_dir_recursive(backend, remote_path, local_path).await
         }
@@ -36,11 +40,8 @@ pub(crate) async fn sftp_download_dir_impl(
 
 /// Upload a local directory to `remote_path`.
 ///
-/// Primary path (1A): client `tar+gz` → SFTP upload `.tar.gz` →
-/// `tar xzf` remotely.
-///
-/// Fallback (1B): if the remote `tar` is missing (exit 127), recurse via
-/// pure SFTP `create_dir` + per-file [`sftp_upload_file_impl`].
+/// Primary path: client `tar+gz` → move the `.tar.gz` remotely → `tar xzf`.
+/// Fallback: if the remote `tar` is missing (exit 127), recurse per file.
 pub(crate) async fn sftp_upload_dir_impl(
     backend: &SftpTransferHandle,
     local_path: &str,
@@ -50,7 +51,7 @@ pub(crate) async fn sftp_upload_dir_impl(
         Ok(()) => Ok(()),
         Err(e) if e.downcast_ref::<RemoteCommandNotFound>().is_some() => {
             tracing::warn!(
-                "SFTP upload: remote tar unavailable, falling back to recursive SFTP ({e})"
+                "transfer upload: remote tar unavailable, falling back to recursive transfer ({e})"
             );
             sftp_upload_dir_recursive(backend, local_path, remote_path).await
         }
@@ -59,9 +60,9 @@ pub(crate) async fn sftp_upload_dir_impl(
 }
 
 /// Marker error type for "the remote shell reported command not found",
-/// used to trigger the recursive-SFTP fallback. We implement `Error`
-/// manually (rather than pulling in `thiserror`) so the dependency surface
-/// stays minimal.
+/// used to trigger the recursive fallback. We implement `Error` manually
+/// (rather than pulling in `thiserror`) so the dependency surface stays
+/// minimal.
 #[derive(Debug)]
 pub(crate) struct RemoteCommandNotFound(pub String);
 
@@ -79,20 +80,13 @@ async fn sftp_download_dir_via_tar(
     remote_path: &str,
     local_path: &str,
 ) -> anyhow::Result<()> {
+    let wire = wire::resolve(backend).await;
     let tmp = remote_tmp_path();
 
     // Split remote_path into parent + basename so we can run
     // `tar czf tmp -C <parent> <basename>`, which packs the directory
     // without its absolute path prefix.
     let (remote_parent, remote_base) = split_parent_basename(remote_path)?;
-
-    let handle_guard = backend.handle.lock().await;
-    let shared = handle_guard
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("SSH handle not available"))?
-        .clone();
-    drop(handle_guard);
-    let h = shared.lock().await;
 
     // 1. Compress the remote directory into a tmp .tar.gz.
     backend
@@ -102,14 +96,17 @@ async fn sftp_download_dir_via_tar(
             remote_path,
         )
         .await;
+    let ssh = backend.ssh_handle().await?;
+    let h = ssh.lock().await;
     let cmd = format!(
         "tar czf {tmp_q} -C {parent_q} {base_q} && printf ok",
         tmp_q = shell_quote(&tmp),
         parent_q = shell_quote(&remote_parent),
         base_q = shell_quote(&remote_base),
     );
-    tracing::info!("SFTP download dir: tar czf cmd={cmd}");
+    tracing::info!("transfer download dir: tar czf cmd={cmd} wire={wire:?}");
     let (code, out) = exec_with_status(&h, &cmd).await;
+    drop(h);
     if code == EXIT_COMMAND_NOT_FOUND {
         return Err(RemoteCommandNotFound(out).into());
     }
@@ -118,52 +115,47 @@ async fn sftp_download_dir_via_tar(
             "remote tar czf failed (exit {code}): {out}"
         ));
     }
-    drop(h);
 
-    // 2. Download + unpack. Stat the remote .tar.gz for the progress bar total.
-    let total = {
-        let s = backend.take_or_open_sftp().await?;
-        let meta_res = s.metadata(&tmp).await;
-        let total = match &meta_res {
-            Ok(m) => m.size.unwrap_or(0),
-            Err(_) => 0,
-        };
-        backend.return_sftp(s, meta_res.map(|_| ())).await?;
-        total
-    };
-    let progress_cb = backend.make_byte_progress_cb(
+    // 2. Move the archive with the selected protocol.
+    let local_archive = local_tmp_path(".tar.gz");
+    let archive_str = local_archive.to_string_lossy().into_owned();
+    let progress = backend.make_progress_cb(
         SftpTransferKind::Download,
         SftpTransferStage::Transfer,
         local_path.to_string(),
-        total,
     );
-    progress_cb(0);
-    let s = backend.take_or_open_sftp().await?;
-    // The tar archive's top-level entry is the remote basename, so unpacking
-    // into `local_path` would add an extra nesting level. Unpack into
-    // `local_path`'s parent instead.
-    let unpack_dir = std::path::Path::new(local_path)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let unpack_dir_str = unpack_dir.to_string_lossy().into_owned();
-    let res = s
-        .download_dir(
-            &tmp,
-            &unpack_dir_str,
-            Some(progress_cb),
-            backend.control.as_deref(),
-        )
-        .await;
-    backend.return_sftp(s, res).await?;
+    let mut result =
+        wire::recv_staged(backend, wire, &tmp, &archive_str, false, Some(progress)).await;
 
-    // 3. Clean up the remote tmp.
+    // 3. Validate + unpack locally. The archive's top-level entry is the
+    //    remote basename, so unpack into `local_path`'s parent to avoid one
+    //    extra nesting level.
+    if result.is_ok() {
+        let unpack_dir = std::path::Path::new(local_path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let archive = local_archive.clone();
+        let unpacked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            validate_gzip(&archive)?;
+            unpack_tar_gz(&archive, &unpack_dir)
+        })
+        .await
+        .unwrap_or_else(|join_err| Err(anyhow::anyhow!("unpack task failed: {join_err}")));
+        if let Err(err) = unpacked {
+            tracing::warn!("transfer download dir: unpack failed: {err:#}");
+            result = Err(err);
+        }
+    }
+
+    // 4. Always remove the local archive and the remote tmp.
+    let _ = std::fs::remove_file(&local_archive);
     backend
         .emit_progress(SftpTransferKind::Download, SftpTransferStage::CleanUp, &tmp)
         .await;
-    let h = shared.lock().await;
+    let h = ssh.lock().await;
     let _ = exec_with_status(&h, &format!("rm -f -- {}", shell_quote(&tmp))).await;
-    Ok(())
+    result
 }
 
 /// Directory upload via client `tar+gz` + remote `tar xzf`.
@@ -172,37 +164,58 @@ async fn sftp_upload_dir_via_tar(
     local_path: &str,
     remote_path: &str,
 ) -> anyhow::Result<()> {
+    let wire = wire::resolve(backend).await;
     let tmp = remote_tmp_path();
 
     // The archive's top-level entry is the remote basename so that
     // `tar xzf tmp -C <remote_parent>` extracts to `<remote_parent>/<remote_base>`.
     let (remote_parent, remote_base) = split_parent_basename(remote_path)?;
 
-    // 1. Client: build tar.gz and upload it to the remote tmp path.
-    //    We don't know the compressed archive size until after `upload_dir`
-    //    builds it internally, so pass total=0 — the progress bar will
-    //    render indeterminate for directory uploads. (The byte counter still
-    //    ticks, just without a meaningful percentage.)
-    let progress_cb = backend.make_byte_progress_cb(
+    // 1. Build the tar.gz locally — `tar` is blocking, keep it off the
+    //    async runtime.
+    backend
+        .emit_progress(
+            SftpTransferKind::Upload,
+            SftpTransferStage::Compress,
+            local_path,
+        )
+        .await;
+    let local_archive = local_tmp_path(".tar.gz");
+    let archive_for_task = local_archive.clone();
+    let source = local_path.to_string();
+    let archive_name = remote_base.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        build_tar_gz(&source, &archive_name, &archive_for_task)
+    })
+    .await
+    .unwrap_or_else(|join_err| Err(anyhow::anyhow!("tar task failed: {join_err}")));
+    if let Err(err) = built {
+        let _ = std::fs::remove_file(&local_archive);
+        return Err(err);
+    }
+
+    // 2. Move the archive to the remote tmp.
+    let progress = backend.make_progress_cb(
         SftpTransferKind::Upload,
         SftpTransferStage::Transfer,
         local_path.to_string(),
-        0,
     );
-    progress_cb(0);
-    let s = backend.take_or_open_sftp().await?;
-    let res = s
-        .upload_dir(
-            local_path,
-            &tmp,
-            &remote_base,
-            Some(progress_cb),
-            backend.control.as_deref(),
-        )
-        .await;
-    backend.return_sftp(s, res).await?;
+    let archive_str = local_archive.to_string_lossy().into_owned();
+    let upload_result =
+        wire::send_staged(backend, wire, &archive_str, &tmp, false, Some(progress)).await;
+    let _ = std::fs::remove_file(&local_archive);
 
-    // 2. Remote: ensure the target parent exists, then extract.
+    let ssh = backend.ssh_handle().await?;
+    if let Err(err) = upload_result {
+        backend
+            .emit_progress(SftpTransferKind::Upload, SftpTransferStage::CleanUp, &tmp)
+            .await;
+        let h = ssh.lock().await;
+        let _ = exec_with_status(&h, &format!("rm -f -- {}", shell_quote(&tmp))).await;
+        return Err(err);
+    }
+
+    // 3. Remote: ensure the target parent exists, then extract.
     backend
         .emit_progress(
             SftpTransferKind::Upload,
@@ -210,14 +223,7 @@ async fn sftp_upload_dir_via_tar(
             remote_path,
         )
         .await;
-    let handle_guard = backend.handle.lock().await;
-    let shared = handle_guard
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("SSH handle not available"))?
-        .clone();
-    drop(handle_guard);
-    let h = shared.lock().await;
-
+    let h = ssh.lock().await;
     let cmd = format!(
         "mkdir -p {parent_q} && tar xzf {tmp_q} -C {parent_q} && rm -f -- {tmp_q} && printf ok",
         parent_q = shell_quote(&remote_parent),
@@ -245,7 +251,7 @@ async fn sftp_upload_dir_via_tar(
     Ok(())
 }
 
-/// Fallback directory download: recurse via pure SFTP, no remote `tar`.
+/// Fallback directory download: recurse per file, no remote `tar`.
 async fn sftp_download_dir_recursive(
     backend: &SftpTransferHandle,
     remote_path: &str,
@@ -253,24 +259,7 @@ async fn sftp_download_dir_recursive(
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(local_path)?;
 
-    let s = backend.take_or_open_sftp().await?;
-    // Borrow the session for the listing, then return it. We re-acquire per
-    // file below (the per-file impl does its own take/return).
-    let entries = s.read_dir(remote_path).await;
-    // Capture whether the listing succeeded so we can return the session
-    // without consuming the entries we want to iterate.
-    let entries = match entries {
-        Ok(e) => {
-            backend.return_sftp(s, Ok(())).await?;
-            e
-        }
-        Err(e) => {
-            let msg = format!("remote read_dir failed: {e}");
-            backend.return_sftp(s, Err(e)).await?;
-            return Err(anyhow::anyhow!(msg));
-        }
-    };
-
+    let entries = remote_fs::list_dir(backend, remote_path).await?;
     for entry in entries {
         if entry.name == "." || entry.name == ".." {
             continue;
@@ -286,8 +275,8 @@ async fn sftp_download_dir_recursive(
             .await?;
         } else {
             // Recursive fallback: we don't pre-stat each child, so pass 0
-            // as the size — the progress bar will render indeterminate
-            // (no total) for these per-file transfers.
+            // as the size — the progress bar renders indeterminate (no total)
+            // for these per-file transfers.
             sftp_download_file_impl(backend, &remote_child, local_child.to_str().unwrap(), 0)
                 .await?;
         }
@@ -295,26 +284,14 @@ async fn sftp_download_dir_recursive(
     Ok(())
 }
 
-/// Fallback directory upload: recurse via pure SFTP, no remote `tar`.
+/// Fallback directory upload: recurse per file, no remote `tar`.
 async fn sftp_upload_dir_recursive(
     backend: &SftpTransferHandle,
     local_path: &str,
     remote_path: &str,
 ) -> anyhow::Result<()> {
     // Ensure the remote target directory exists.
-    {
-        let s = backend.take_or_open_sftp().await?;
-        let res = s.create_dir(remote_path).await;
-        // `create_dir` fails if the dir already exists — treat that as ok.
-        let res = res.or_else(|e| {
-            // SFTP returns Failure(4) for "failure" which covers
-            // already-exists; we don't have the status code here so just
-            // log and continue.
-            tracing::debug!("remote mkdir {remote_path} returned {e} (assuming exists)");
-            Ok(())
-        });
-        backend.return_sftp(s, res).await?;
-    }
+    remote_fs::create_dir(backend, remote_path).await?;
 
     let mut entries = tokio::fs::read_dir(local_path).await?;
     while let Some(entry) = entries.next_entry().await? {

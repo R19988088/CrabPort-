@@ -139,8 +139,10 @@ fn main() {
 
         gpui_component::init(cx);
 
-        // Force dark theme regardless of system appearance.
-        gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
+        // Match gpui-component's semantic palette (inputs, menus, tab
+        // labels, disabled text) to the persisted CrabPort theme. A
+        // light palette must not keep dark-mode component text.
+        crabport_ui::color::sync_component_mode(cx);
 
         // macOS: enable sidebar vibrancy (毛玻璃). Patches the gpui-component
         // theme background to transparent so `gpui_component::Root` doesn't

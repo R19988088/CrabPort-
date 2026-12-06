@@ -10,6 +10,45 @@ use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::motion::{EASE_LINEAR, duration_base};
 
+/// Sun / moon theme switch in the top-right cluster.
+///
+/// One circular slot shows the *current* mode (sun for light, moon for
+/// dark) and toggles to the other palette on click. Keeping a single slot
+/// avoids the segmented control's two-icon width and makes the top bar
+/// read like native apps.
+fn render_theme_toggle(handle: Entity<CrabportApp>) -> impl IntoElement {
+    let is_light = crate::color::is_light_theme();
+    let (icon, target) = if is_light {
+        ("icons/sun.svg", "modern-dark")
+    } else {
+        ("icons/moon.svg", "modern-light")
+    };
+
+    Button::new("theme-toggle")
+        .ghost()
+        .centered(true)
+        .child(
+            svg()
+                .path(icon)
+                .size_4()
+                .text_color(rgb(text_primary())),
+        )
+        .h_7()
+        .w_7()
+        .rounded_full()
+        .border_1()
+        .border_color(border())
+        .bg(input_bg())
+        .px_0()
+        .occlude_mouse()
+        .on_click(move |_e, _w, cx| {
+            handle.update(cx, |_, cx| {
+                crate::color::apply_theme(target);
+                crate::refresh_theme_with(cx);
+            });
+        })
+}
+
 pub fn render_tab_bar(
     handle: &Entity<CrabportApp>,
     tabs: &[Tab],
@@ -41,11 +80,12 @@ pub fn render_tab_bar(
     // the window controls). The scrollable tabs region insets its right side
     // by this amount so its content never slides under the pinned controls.
     let right_reserve = if HAS_CLIENT_CONTROLS {
-        // 3 control buttons (w_9 = 36px each) + gaps + right padding
-        px(36.0 * 3.0 + 4.0 * 3.0 + 8.0 + 36.0 + 4.0)
+        // 3 control buttons (w_9 = 36px each) + gaps + right padding,
+        // plus the `+` button and the single sun/moon toggle (w_7 = 28px).
+        px(36.0 * 3.0 + 4.0 * 3.0 + 8.0 + 36.0 + 4.0 + 28.0 + 4.0)
     } else {
-        // + button (w_9 = 36px) + gap + right padding
-        px(36.0 + 4.0 + 8.0)
+        // + button (w_9 = 36px) + gap + right padding + theme toggle.
+        px(36.0 + 4.0 + 8.0 + 28.0 + 4.0)
     };
 
     div()
@@ -155,6 +195,15 @@ pub fn render_tab_bar(
                         .flex()
                         .items_center()
                         .flex_shrink_0()
+                        // Block the tab-bar's Windows drag-region hitbox all
+                        // the way, not just for non-scroll mouse events. The
+                        // drag region is registered on the tab-bar parent; a
+                        // `BlockMouseExceptScroll` chip still leaves the
+                        // parent in `mouse_hit_test.ids`, so WM_NCHITTEST
+                        // returns HTCAPTION and a single click is swallowed
+                        // (a double click maximizes the window) before the
+                        // button's `on_click` can run.
+                        .occlude()
                         .with_transition(wrapper_id)
                         .transition_when_else(
                             is_active,
@@ -179,9 +228,9 @@ pub fn render_tab_bar(
                                     // instead of starting a window drag on
                                     // Windows/Linux.
                                     .occlude_mouse()
-                                    .on_click(move |_e, _w, cx| {
-                                        h2.update(cx, |app, _| {
-                                            app.activate_tab(tab_id);
+                                    .on_click(move |_e, w, cx| {
+                                        h2.update(cx, |app, cx| {
+                                            app.activate_tab_from_tab_bar(tab_id, w, cx);
                                         });
                                     });
                             if !is_home_tab && tab.kind != TabKind::Sftp {
@@ -211,7 +260,12 @@ pub fn render_tab_bar(
                 .gap_1()
                 .pr_1()
                 .py_1()
+                // Same drag-region escape hatch as the tab wrappers: without
+                // a hard block, `+` / window-control clicks can be swallowed
+                // by the tab bar's HTCAPTION hit test on Windows.
+                .occlude()
                 .bg(rgb(bg_tab_bar()))
+                .child(render_theme_toggle(h.clone()))
                 .child(
                     Button::new("tab-add")
                         .tab()

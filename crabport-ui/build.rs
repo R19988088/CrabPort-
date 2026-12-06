@@ -113,6 +113,12 @@ fn main() {
     // paths into the source tree — that way the emitted file can be
     // `include!`'d from anywhere and the paths still resolve.
     let assets_dir = manifest_dir.join("assets");
+    // Watching the directory itself makes Cargo re-run this script when a
+    // *new* asset is added or removed. The per-file watches below only catch
+    // edits to files that existed on the previous run, so without this a
+    // freshly added icon would be missing from the embedded table (and the
+    // UI would render a blank button until a manual rebuild).
+    println!("cargo:rerun-if-changed={}", assets_dir.display());
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     collect_assets(&assets_dir, &assets_dir, &mut entries);
     entries.sort_by(|a, b| a.0.cmp(&b.0));

@@ -12,3 +12,10 @@ async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 tar = "0.4"
 flate2 = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# `process` is only needed by the SCP integration tests that drive a real
+# `scp` binary; keeping it out of the library dependency set keeps the
+# shipped build lean. `rt-multi-thread` gives those tests a blocking pool for
+# the spawned child.
+tokio = { version = "1", features = ["process", "rt-multi-thread", "io-util", "macros"] }

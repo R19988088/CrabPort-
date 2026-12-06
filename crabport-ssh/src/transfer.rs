@@ -1,56 +1,41 @@
 mod dir;
 mod file;
 mod handle;
-mod path;
+pub(crate) mod path;
+mod remote_fs;
+mod wire;
 
 use crabport_sftp::CrabPortSftp;
 use crabport_terminal::terminal::{BackendEvent, SftpTransferKind, SftpTransferStage};
 
 use crate::monitor::exec_with_status;
+use crate::scp_fs::RemoteKind;
 use dir::RemoteCommandNotFound;
 pub(crate) use dir::{sftp_download_dir_impl, sftp_upload_dir_impl};
 pub(crate) use file::{sftp_download_file_impl, sftp_upload_file_impl};
 pub(crate) use handle::SftpTransferHandle;
 use path::{join_remote_path, remote_tmp_path, shell_quote, split_parent_basename};
+pub(crate) use remote_fs::canonicalize_and_list;
 
 /// Download `remote_path` into `local_path`.
 ///
 /// Dispatches based on what `remote_path` is:
 ///   - regular file → single-file gzip staging ([`sftp_download_file_impl`])
-///   - directory → tar.gz staging with recursive SFTP fallback
+///   - directory → tar.gz staging with recursive fallback
 ///     ([`sftp_download_dir_impl`])
+///
+/// On servers without an SFTP subsystem the type check goes through the
+/// shell (`test -d`), so the dispatch itself works in SCP-only mode.
 pub(crate) async fn sftp_download_impl(
     backend: &SftpTransferHandle,
     remote_path: &str,
     local_path: &str,
 ) -> anyhow::Result<()> {
-    tracing::info!("SFTP download impl: remote={remote_path} local={local_path}");
-    let (is_dir, original_size) = {
-        let s = backend.take_or_open_sftp().await?;
-        let meta_res = s.metadata(remote_path).await;
-        let (is_dir, size) = match meta_res {
-            Ok(m) => {
-                let is_dir = m.file_type().is_dir();
-                let size = m.size.unwrap_or(0);
-                (is_dir, size)
-            }
-            Err(e) => {
-                let msg = format!("remote stat failed: {e}");
-                backend
-                    .return_sftp(s, Err(anyhow::anyhow!(msg.clone())))
-                    .await
-                    .ok();
-                return Err(anyhow::anyhow!(msg));
-            }
-        };
-        backend.return_sftp(s, Ok(())).await?;
-        (is_dir, size)
-    };
-
-    if is_dir {
-        sftp_download_dir_impl(backend, remote_path, local_path).await
-    } else {
-        sftp_download_file_impl(backend, remote_path, local_path, original_size).await
+    tracing::info!("transfer download impl: remote={remote_path} local={local_path}");
+    match remote_fs::kind(backend, remote_path).await? {
+        RemoteKind::Missing => Err(anyhow::anyhow!("remote path not found: {remote_path}")),
+        RemoteKind::Dir => sftp_download_dir_impl(backend, remote_path, local_path).await,
+        RemoteKind::File => sftp_download_file_impl(backend, remote_path, local_path, 0).await,
     }
 }
 
@@ -147,27 +132,32 @@ async fn sftp_upload_batch_via_tar(
 
     let local_tmp = build_batch_tar_gz(items)?;
 
-    // 2. Upload the tar.gz via `upload_file` (data is already compressed,
-    //    so no `upload_file_gz`).
-    let total = std::fs::metadata(&local_tmp).map(|m| m.len()).unwrap_or(0);
-    let progress_cb = backend.make_byte_progress_cb(
+    // 2. Move the tar.gz with the selected wire protocol. The data is already
+    //    compressed, so no inline gzip is requested.
+    let wire = wire::resolve(backend).await;
+    let progress = backend.make_progress_cb(
         SftpTransferKind::Upload,
         SftpTransferStage::Transfer,
         format!("batch upload ({} files)", items.len()),
-        total,
     );
-    progress_cb(0);
-    let s = backend.take_or_open_sftp().await?;
     let local_tmp_str = local_tmp.to_string_lossy().into_owned();
-    let res = s
-        .upload_file(
-            &local_tmp_str,
-            &remote_tmp,
-            Some(progress_cb),
-            backend.control.as_deref(),
-        )
-        .await;
-    backend.return_sftp(s, res).await?;
+    let send_result = wire::send_staged(
+        backend,
+        wire,
+        &local_tmp_str,
+        &remote_tmp,
+        false,
+        Some(progress),
+    )
+    .await;
+    if let Err(err) = send_result {
+        let _ = std::fs::remove_file(&local_tmp);
+        if let Ok(handle) = backend.ssh_handle().await {
+            let h = handle.lock().await;
+            let _ = exec_with_status(&h, &format!("rm -f -- {}", shell_quote(&remote_tmp))).await;
+        }
+        return Err(err);
+    }
 
     // 3. Extract on the remote.
     backend
@@ -266,38 +256,46 @@ fn build_batch_tar_gz(items: &[(String, String)]) -> anyhow::Result<std::path::P
 /// Delete a remote file or directory. Stats the path first to choose
 /// `remove_file` vs `remove_dir` — SFTP's `remove_dir` only works on empty
 /// directories, so for non-empty dirs we fall back to a recursive walk that
-/// deletes contents depth-first.
+/// deletes contents depth-first. SCP-only hosts run `rm -rf` instead.
 pub(crate) async fn sftp_delete_impl(
     backend: &SftpTransferHandle,
     remote_path: &str,
 ) -> anyhow::Result<()> {
-    tracing::info!("SFTP delete: remote={remote_path}");
-    let s = backend.take_or_open_sftp().await?;
-    let meta_res = s.metadata(remote_path).await;
-    let is_dir = match &meta_res {
-        Ok(m) => m.file_type().is_dir(),
-        Err(e) => {
-            let msg = format!("remote stat failed: {e}");
+    tracing::info!("transfer delete: remote={remote_path}");
+    let session = match backend.take_or_open_sftp().await {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::info!(
+                error = %err,
+                "SFTP subsystem unavailable; deleting with shell"
+            );
+            let handle = backend.ssh_handle().await?;
+            let guard = handle.lock().await;
+            return crate::scp_fs::remove(&guard, remote_path).await;
+        }
+    };
+
+    let meta = match session.metadata(remote_path).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            let msg = format!("remote stat failed: {err}");
             backend
-                .return_sftp(s, Err(anyhow::anyhow!(msg.clone())))
+                .return_sftp(session, Err(anyhow::anyhow!(msg.clone())))
                 .await
                 .ok();
             return Err(anyhow::anyhow!(msg));
         }
     };
-    backend.return_sftp(s, meta_res.map(|_| ())).await?;
+    let is_dir = meta.file_type().is_dir();
 
     if !is_dir {
-        let s = backend.take_or_open_sftp().await?;
-        let res = s.remove_file(remote_path).await;
-        backend.return_sftp(s, res).await?;
-        return Ok(());
+        let res = session.remove_file(remote_path).await;
+        return backend.return_sftp(session, res).await;
     }
 
-    let s = backend.take_or_open_sftp().await?;
-    let direct = s.remove_dir(remote_path).await;
+    let direct = session.remove_dir(remote_path).await;
     let direct_ok = direct.is_ok();
-    backend.return_sftp(s, direct).await.ok();
+    backend.return_sftp(session, direct).await.ok();
     if direct_ok {
         return Ok(());
     }
@@ -305,19 +303,15 @@ pub(crate) async fn sftp_delete_impl(
     sftp_delete_dir_recursive(backend, remote_path).await
 }
 
-/// Rename a remote file or directory. Thin wrapper around the SFTP
-/// `rename` primitive — no staging or transfer involved.
+/// Rename a remote file or directory. No staging or transfer involved; falls
+/// back to shell `mv` on SCP-only hosts.
 pub(crate) async fn sftp_rename_impl(
     backend: &SftpTransferHandle,
     old_path: &str,
     new_path: &str,
 ) -> anyhow::Result<()> {
-    tracing::info!("SFTP rename: old={old_path} new={new_path}");
-    let s = backend.take_or_open_sftp().await?;
-    let res = s.rename(old_path, new_path).await;
-    let res = res.map_err(|e| anyhow::anyhow!("rename '{old_path}' -> '{new_path}' failed: {e}"));
-    backend.return_sftp(s, res).await?;
-    Ok(())
+    tracing::info!("transfer rename: old={old_path} new={new_path}");
+    remote_fs::rename(backend, old_path, new_path).await
 }
 
 /// Create a directory on the remote host. Parent directories must already
@@ -327,22 +321,8 @@ pub(crate) async fn sftp_mkdir_impl(
     backend: &SftpTransferHandle,
     remote_path: &str,
 ) -> anyhow::Result<()> {
-    tracing::info!("SFTP mkdir: remote={remote_path}");
-    let s = backend.take_or_open_sftp().await?;
-    let res = s.create_dir(remote_path).await;
-    if res.is_err() {
-        // `create_dir` fails if the directory already exists — re-stat to
-        // confirm: if the path exists as a dir, swallow the error.
-        let meta = s.metadata(remote_path).await;
-        let exists_dir = matches!(meta, Ok(ref m) if m.file_type().is_dir());
-        backend.return_sftp(s, meta.map(|_| ())).await.ok();
-        if exists_dir {
-            return Ok(());
-        }
-        return Err(anyhow::anyhow!("mkdir '{remote_path}' failed"));
-    }
-    backend.return_sftp(s, res).await?;
-    Ok(())
+    tracing::info!("transfer mkdir: remote={remote_path}");
+    remote_fs::create_dir(backend, remote_path).await
 }
 
 /// Open a remote file in the local OS default editor and re-upload on save.

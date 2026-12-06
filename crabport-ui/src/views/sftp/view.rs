@@ -187,6 +187,14 @@ impl SftpTabView {
         }
     }
 
+    /// Whether the given panel is in the `Disconnected` placeholder state.
+    /// Used by the tab bar to auto-bind the SFTP tab to the terminal host
+    /// the user just came from, without stealing a panel that is already
+    /// connected to a chosen host.
+    pub fn is_panel_disconnected(&self, side: PanelSide) -> bool {
+        self.panel(side).host.is_disconnected()
+    }
+
     /// Read the local filesystem entries for a given path.
     /// Returns `FileEntry` tuples, sorted directories-first then
     /// alphabetically. Does NOT prepend `..` — that's added at render
@@ -1106,6 +1114,21 @@ impl SftpTabView {
                 });
             }
         });
+
+        // The panel renders from the hidden TerminalView's state. Without an
+        // observer the parent only renders once (while the connection overlay
+        // is up) and never sees the first listing; the user gets a permanently
+        // empty pane. Repaint whenever the terminal entity changes.
+        let terminal_for_observer = terminal_view.clone();
+        let side_for_observer = side;
+        cx.observe(&terminal_for_observer, move |this, _terminal, cx| {
+            // Pull the fresh listing / cwd out of the terminal entity and
+            // update this panel's state before repainting. Re-rendering
+            // without this would repaint the same empty snapshot.
+            this.sync_remote_state(side_for_observer, cx);
+            cx.notify();
+        })
+        .detach();
 
         let panel = self.panel_mut(side);
         panel.host = PanelHost::Remote {

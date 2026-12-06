@@ -31,6 +31,10 @@ pub fn set_locale(locale: &str) {
 /// across the main window and any auxiliary windows (Settings, About, …).
 pub fn refresh_theme_with(cx: &mut gpui::App) {
     crate::color::refresh_theme();
+    // gpui-component widgets (inputs, menus, tab labels, disabled states)
+    // read their own semantic palette; keep it in the same light/dark mode
+    // as the CrabPort palette so their text stays readable.
+    crate::color::sync_component_mode(cx);
     // `refresh_windows` queues a full repaint of every live window — each
     // repaint re-reads the `color::*()` accessors and picks up the new
     // palette without us having to enumerate window handles here.

@@ -5,11 +5,7 @@ use anyhow::Result;
 /// The archive's top-level entry is named `archive_name`, so unpacking with
 /// `tar xzf ... -C <dst>` yields `<dst>/<archive_name>/...` rather than
 /// flattening the contents into `<dst>/...`.
-pub(crate) fn build_tar_gz(
-    local_dir: &str,
-    archive_name: &str,
-    out_path: &std::path::Path,
-) -> Result<()> {
+pub fn build_tar_gz(local_dir: &str, archive_name: &str, out_path: &std::path::Path) -> Result<()> {
     let file = std::fs::File::create(out_path)?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
@@ -20,11 +16,47 @@ pub(crate) fn build_tar_gz(
     Ok(())
 }
 
+/// Gzip a local file into another local file.
+///
+/// Used by the SCP transfer path: SCP needs the payload size before it can
+/// emit the `C` header, so unlike the SFTP path (which compresses in flight)
+/// the SCP path has to materialise the compressed file first.
+pub fn gzip_to_file(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let file = std::fs::File::create(dst)?;
+    let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    std::io::copy(&mut input, &mut encoder)?;
+    encoder.finish()?;
+    Ok(())
+}
+
+/// Decompress a local `.gz` file into `out_path`, returning the
+/// decompressed byte count.
+pub fn gunzip_to_file(gz: &std::path::Path, out_path: &std::path::Path) -> Result<u64> {
+    use std::io::Write as _;
+    let input = std::fs::File::open(gz)?;
+    let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(input));
+    let mut output = std::fs::File::create(out_path)?;
+    let n = std::io::copy(&mut decoder, &mut output)?;
+    output.flush()?;
+    Ok(n)
+}
+
+/// Unpack a local `.tar.gz` into `dst_dir`, creating the directory if needed.
+pub fn unpack_tar_gz(archive: &std::path::Path, dst_dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dst_dir)?;
+    let file = std::fs::File::open(archive)?;
+    let decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
+    let mut tar = tar::Archive::new(decoder);
+    tar.unpack(dst_dir)?;
+    Ok(())
+}
+
 /// Build a unique local tmp path with the given suffix.
 ///
 /// Uses a `crabport-` prefix and a per-process counter + timestamp so two
 /// concurrent transfers don't collide. Lives under `std::env::temp_dir()`.
-pub(crate) fn local_tmp_path(suffix: &str) -> std::path::PathBuf {
+pub fn local_tmp_path(suffix: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -43,7 +75,7 @@ pub(crate) fn local_tmp_path(suffix: &str) -> std::path::PathBuf {
 ///
 /// Reads the whole file through a `GzDecoder` and checks the CRC + size
 /// trailer — if either mismatches, the stream was truncated or corrupt.
-pub(crate) fn validate_gzip(path: &std::path::Path) -> Result<()> {
+pub fn validate_gzip(path: &std::path::Path) -> Result<()> {
     let file = std::fs::File::open(path)?;
     let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
     // Drain the decoder fully — `GzDecoder` verifies the CRC32 and isize
@@ -86,10 +118,7 @@ mod tests {
         let file = std::fs::File::open(&out).unwrap();
         let decoder = flate2::read::GzDecoder::new(file);
         tar::Archive::new(decoder).unpack(&dst).unwrap();
-        assert_eq!(
-            std::fs::read(dst.join("bundle/a.txt")).unwrap(),
-            b"hello"
-        );
+        assert_eq!(std::fs::read(dst.join("bundle/a.txt")).unwrap(), b"hello");
         assert_eq!(
             std::fs::read(dst.join("bundle/sub/b.txt")).unwrap(),
             b"world"
@@ -128,7 +157,13 @@ mod tests {
         let a = local_tmp_path(".tar.gz");
         let b = local_tmp_path(".tar.gz");
         assert_ne!(a, b);
-        assert!(a.file_name().unwrap().to_str().unwrap().starts_with("crabport-"));
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("crabport-")
+        );
         assert!(a.to_str().unwrap().ends_with(".tar.gz"));
     }
 }
