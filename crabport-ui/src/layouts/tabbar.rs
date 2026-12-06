@@ -27,12 +27,7 @@ fn render_theme_toggle(handle: Entity<CrabportApp>) -> impl IntoElement {
     Button::new("theme-toggle")
         .ghost()
         .centered(true)
-        .child(
-            svg()
-                .path(icon)
-                .size_4()
-                .text_color(rgb(text_primary())),
-        )
+        .child(svg().path(icon).size_4().text_color(rgb(text_primary())))
         .h_7()
         .w_7()
         .rounded_full()
