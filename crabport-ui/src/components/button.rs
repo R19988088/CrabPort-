@@ -288,6 +288,17 @@ impl RenderOnce for Button {
         let border = self.border;
         let text = self.text;
         let text_disabled = self.text_disabled;
+        // Text colour must live on the content itself, not the animated root.
+        // `root.with_transition(...)` caches the root's StyleRefinement, and
+        // a cached text colour would survive a runtime theme switch (leaving
+        // white labels on a light background). Backgrounds animate correctly
+        // because they have explicit transition rules; the label is a plain
+        // child and needs to inherit a freshly resolved colour every frame.
+        let label_color = if self.disabled.unwrap_or_default() {
+            text_disabled
+        } else {
+            text
+        };
         // Interpret each color as rgba() so the alpha channel is respected.
         // Constants ≤ 0xFFFFFF (3-byte RGB) get an implicit opaque alpha
         // (0xff) appended; 4-byte 0xRRGGBBAA constants use their own alpha.
@@ -339,6 +350,7 @@ impl RenderOnce for Button {
 
         // Content area
         let mut content = div()
+            .text_color(to_color(label_color))
             .items_center()
             .gap_2()
             .min_w_0()
@@ -430,37 +442,37 @@ impl RenderOnce for Button {
         // State transitions — use `move` closures so u32 values are captured by value ('static)
         root.with_transition(self.id).when_else(
             self.disabled.unwrap_or_default(),
+            move |this| this.bg(to_color(bg_disabled)),
             move |this| {
-                this.bg(to_color(bg_disabled))
-                    .text_color(to_color(text_disabled))
-            },
-            move |this| {
-                this.text_color(to_color(text))
-                    .when_some(self.on_hover, |this, on_hover| {
-                        this.on_hover(move |h, w, a| (on_hover)(h, w, a))
+                this.when_some(self.on_hover, |this, on_hover| {
+                    this.on_hover(move |h, w, a| (on_hover)(h, w, a))
+                })
+                .when_some(self.on_click, |this, on_click| {
+                    this.on_click(move |e, w, a| {
+                        (on_click)(e, w, a);
+                        // Prevent the click from bubbling to parent
+                        // elements (e.g. row double-click handlers).
+                        a.stop_propagation();
                     })
-                    .when_some(self.on_click, |this, on_click| {
-                        this.on_click(move |e, w, a| {
-                            (on_click)(e, w, a);
-                            // Prevent the click from bubbling to parent
-                            // elements (e.g. row double-click handlers).
-                            a.stop_propagation();
-                        })
-                    })
-                    .transition_when_else(
-                        self.selected.unwrap_or_default(),
-                        duration_slow(),
-                        EASE_STANDARD,
-                        move |this| this.bg(to_color(bg_selected)),
-                        move |this| this.bg(to_color(bg)),
-                    )
-                    .transition_on_hover(duration_slow(), EASE_STANDARD, move |hovered, this| {
+                })
+                .transition_when_else(
+                    self.selected.unwrap_or_default(),
+                    duration_slow(),
+                    EASE_STANDARD,
+                    move |this| this.bg(to_color(bg_selected)),
+                    move |this| this.bg(to_color(bg)),
+                )
+                .transition_on_hover(
+                    duration_slow(),
+                    EASE_STANDARD,
+                    move |hovered, this| {
                         if *hovered {
                             this.bg(to_color(bg_hover))
                         } else {
                             this
                         }
-                    })
+                    },
+                )
             },
         )
     }
